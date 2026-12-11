@@ -1,80 +1,121 @@
 name: Geph5 autobuild
-
 on:
-  schedule:
-    - cron: '17 0 * * *'
+  schedule: [{ cron: '17 0 * * *' }]
   workflow_dispatch:
-
-permissions:
-  contents: read
-
-concurrency:
-  group: geph5-autobuild
-  cancel-in-progress: false
-
+permissions: { contents: read }
+concurrency: geph5-autobuild
 jobs:
-  check:
+  versions:
     runs-on: ubuntu-24.04
     outputs:
-      packages: ${{ steps.check.outputs.packages }}
+      client: ${{ steps.latest.outputs.client }}
+      app: ${{ steps.latest.outputs.app }}
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - id: check
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - id: latest
         run: |
-          packages=$(bash scripts/autobuild.sh check)
-          echo "packages=$packages" >> "$GITHUB_OUTPUT"
-
+          for name in client app; do
+            version=$(curl -fsSL -A "Geph5 autobuild ($GITHUB_REPOSITORY)" "https://crates.io/api/v1/crates/geph5-$name" | jq -er '.crate.max_stable_version')
+            echo "$name=$version" >> "$GITHUB_OUTPUT"
+          done
   build:
-    needs: check
-    if: needs.check.outputs.packages != '[]'
-    runs-on: ${{ startsWith(matrix.platform, 'windows-') && 'windows-2025' || 'ubuntu-24.04' }}
+    needs: versions
+    env:
+      CLIENT: ${{ needs.versions.outputs.client }}
+      APP: ${{ needs.versions.outputs.app }}
     strategy:
-      fail-fast: false
       matrix:
-        package: ${{ fromJSON(needs.check.outputs.packages) }}
-        platform: [windows-x86, windows-x64, linux-musl-x64, linux-musl-arm64]
+        include:
+          - { os: ubuntu-24.04, arch: linux-x86_64, target: x86_64-unknown-linux-musl, apk: x86_64 }
+          - { os: ubuntu-24.04, arch: linux-aarch64, target: aarch64-unknown-linux-musl, apk: aarch64_generic }
+          - { os: ubuntu-24.04, arch: linux-aarch64-cortex-a72, target: aarch64-unknown-linux-musl, apk: aarch64_cortex-a72, cpu: cortex-a72 }
+          - { os: ubuntu-24.04, arch: linux-x86_64-v3, target: x86_64-unknown-linux-musl, apk: x86_64, apk_suffix: -v3, cpu: x86-64-v3 }
+          - { os: windows-2025, arch: windows-x64, target: x86_64-pc-windows-msvc }
+          - { os: windows-2025, arch: windows-x64-v3, target: x86_64-pc-windows-msvc, cpu: x86-64-v3 }
+    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
+      - { uses: actions/checkout@v7, with: { persist-credentials: false } }
       - shell: bash
-        env:
-          CRATE: ${{ matrix.package.crate }}
-          VERSION: ${{ matrix.package.version }}
-          PLATFORM: ${{ matrix.platform }}
-        run: bash scripts/autobuild.sh build "$CRATE" "$VERSION" "$PLATFORM"
+        env: { TARGET: '${{ matrix.target }}', CPU: '${{ matrix.cpu }}' }
+        run: |
+          if [[ $RUNNER_OS == Linux ]]; then cargo install cross --locked; fi
+          for spec in "geph5-client:$CLIENT" "geph5-app:$APP"; do
+            crate=${spec%:*} version=${spec#*:}
+            binary=${crate/geph5-app/geph5}
+            if [[ $RUNNER_OS == Linux ]]; then
+              curl -fsSL "https://static.crates.io/crates/$crate/$crate-$version.crate" | tar -xz
+              flags=()
+              if [[ -n $CPU ]]; then flags+=(--config "target.$TARGET.rustflags=['-C','target-cpu=$CPU']"); fi
+              (cd "$crate-$version" && cross build "${flags[@]}" --release --target "$TARGET" --target-dir target --bin "$binary")
+              install -D "$crate-$version/target/$TARGET/release/$binary" "out/bin/$binary"
+            else
+              RUSTFLAGS="-C target-feature=+crt-static${CPU:+ -C target-cpu=$CPU}" cargo install --no-track --target "$TARGET" --version "=$version" --bin "$binary" --root . "$crate"
+            fi
+          done
+      - if: runner.os == 'Linux'
+        env: { ARCH: '${{ matrix.apk }}' }
+        run: docker run --rm -v "$PWD:/work" -w /work -e ARCH -e CLIENT -e APP alpine:3.25 sh scripts/package-apk.sh
+      - if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v7
+        with: { name: 'openwrt-${{ matrix.apk }}${{ matrix.apk_suffix }}', path: 'out/apk/*.apk', if-no-files-found: error }
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.package.crate }}-v${{ matrix.package.version }}-${{ matrix.platform }}
-          path: dist/${{ matrix.package.crate }}-v${{ matrix.package.version }}/*
+          name: ${{ matrix.arch }}
+          path: ${{ runner.os == 'Linux' && 'out/bin/*' || 'bin/*.exe' }}
           if-no-files-found: error
-          overwrite: true
-
-  release:
-    needs: [check, build]
-    if: ${{ !cancelled() && needs.check.result == 'success' && needs.check.outputs.packages != '[]' }}
+  publish:
+    needs: [versions, build]
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        package: ${{ fromJSON(needs.check.outputs.packages) }}
+    permissions: { contents: read, packages: write }
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
+      - { uses: actions/checkout@v7, with: { persist-credentials: false } }
       - uses: actions/download-artifact@v8
-        with:
-          pattern: ${{ matrix.package.crate }}-v${{ matrix.package.version }}-*
-          path: dist/${{ matrix.package.crate }}-v${{ matrix.package.version }}
-          merge-multiple: true
+        with: { name: linux-x86_64, path: ctx/amd64 }
+      - uses: actions/download-artifact@v8
+        with: { name: linux-aarch64, path: ctx/arm64 }
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with: { registry: ghcr.io, username: '${{ github.actor }}', password: '${{ github.token }}' }
+      - env:
+          CLIENT: ${{ needs.versions.outputs.client }}
+          APP: ${{ needs.versions.outputs.app }}
+        run: |
+          for spec in "geph5-client:$CLIENT" "geph5-app:$APP"; do
+            crate=${spec%:*} version=${spec#*:}
+            image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$crate
+            docker buildx build --platform linux/amd64,linux/arm64 --target "$crate" -f Containerfile --push -t "$image:${version/+/_}" -t "$image:latest" ctx
+          done
+  release:
+    needs: [versions, build]
+    runs-on: ubuntu-24.04
+    permissions: { contents: write }
+    steps:
+      - uses: actions/download-artifact@v8
+        with: { path: artifacts }
       - env:
           GH_TOKEN: ${{ github.token }}
-          CRATE: ${{ matrix.package.crate }}
-          VERSION: ${{ matrix.package.version }}
-        run: bash scripts/autobuild.sh release "$CRATE" "$VERSION"
+          GH_REPO: ${{ github.repository }}
+          CLIENT: ${{ needs.versions.outputs.client }}
+          APP: ${{ needs.versions.outputs.app }}
+        run: |
+          for spec in "geph5-client:$CLIENT" "geph5-app:$APP"; do
+            crate=${spec%:*} version=${spec#*:}
+            binary=${crate/geph5-app/geph5}
+            tag=$crate-v$version
+            mkdir "$tag"
+            for dir in artifacts/linux-*; do
+              chmod +x "$dir/$binary"
+              tar -czf "$tag/$tag-${dir##*/}.tar.gz" -C "$dir" "$binary"
+            done
+            for dir in artifacts/windows-*; do
+              python3 -m zipfile -c "$tag/$tag-${dir##*/}.zip" "$dir/$binary.exe"
+            done
+            for dir in artifacts/openwrt-*; do
+              cp "$dir/$crate-${version%%+*}-r1.apk" "$tag/$crate-${version%%+*}-r1-${dir##*/}.apk"
+            done
+            if gh release view "$tag" >/dev/null; then
+              gh release upload "$tag" "$tag"/* --clobber
+            else
+              gh release create "$tag" "$tag"/* --target "$GITHUB_SHA" --notes "https://crates.io/crates/$crate/$version"
+            fi
+          done
