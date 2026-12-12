@@ -11,12 +11,14 @@ jobs:
       client: ${{ steps.latest.outputs.client }}
       app: ${{ steps.latest.outputs.app }}
     steps:
-      - { uses: actions/checkout@v7, with: { persist-credentials: false } }
+      - &checkout
+        uses: actions/checkout@v7
+        with: { persist-credentials: false }
       - id: latest
         run: bash scripts/versions.sh
   build:
     needs: versions
-    env:
+    env: &versions
       CLIENT: ${{ needs.versions.outputs.client }}
       APP: ${{ needs.versions.outputs.app }}
     strategy:
@@ -30,27 +32,29 @@ jobs:
           - { os: windows-2025, arch: windows-x64-v3, target: x86_64-pc-windows-msvc, cpu: x86-64-v3 }
     runs-on: ${{ matrix.os }}
     steps:
-      - { uses: actions/checkout@v7, with: { persist-credentials: false } }
+      - *checkout
       - shell: bash
         env: { TARGET: '${{ matrix.target }}', CPU: '${{ matrix.cpu }}' }
         run: bash scripts/build.sh
-      - if: runner.os == 'Linux'
+      - if: matrix.apk
+        uses: docker://alpine:3.25
         env: { ARCH: '${{ matrix.apk }}' }
-        run: docker run --rm -v "$PWD:/work" -w /work -e ARCH -e CLIENT -e APP alpine:3.25 sh scripts/package-apk.sh
-      - if: runner.os == 'Linux'
+        with: { entrypoint: /bin/sh, args: scripts/package-apk.sh }
+      - if: matrix.apk
         uses: actions/upload-artifact@v7
         with: { name: 'openwrt-${{ matrix.apk }}${{ matrix.apk_suffix }}', path: 'out/apk/*.apk', if-no-files-found: error }
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.arch }}
-          path: ${{ runner.os == 'Linux' && 'out/bin/*' || 'bin/*.exe' }}
+          path: ${{ case(runner.os == 'Linux', 'out/bin/*', 'bin/*.exe') }}
           if-no-files-found: error
   publish:
     needs: [versions, build]
+    env: *versions
     runs-on: ubuntu-24.04
     permissions: { contents: read, packages: write }
     steps:
-      - { uses: actions/checkout@v7, with: { persist-credentials: false } }
+      - *checkout
       - uses: actions/download-artifact@v8
         with: { name: linux-x86_64, path: ctx/amd64 }
       - uses: actions/download-artifact@v8
@@ -59,21 +63,17 @@ jobs:
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with: { registry: ghcr.io, username: '${{ github.actor }}', password: '${{ github.token }}' }
-      - env:
-          CLIENT: ${{ needs.versions.outputs.client }}
-          APP: ${{ needs.versions.outputs.app }}
-        run: bash scripts/publish.sh
+      - run: bash scripts/publish.sh
   release:
     needs: [versions, build]
+    env: *versions
     runs-on: ubuntu-24.04
     permissions: { contents: write }
     steps:
-      - { uses: actions/checkout@v7, with: { persist-credentials: false } }
+      - *checkout
       - uses: actions/download-artifact@v8
         with: { path: artifacts }
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          CLIENT: ${{ needs.versions.outputs.client }}
-          APP: ${{ needs.versions.outputs.app }}
         run: bash scripts/release.sh
