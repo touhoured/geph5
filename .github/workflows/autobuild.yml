@@ -11,12 +11,9 @@ jobs:
       client: ${{ steps.latest.outputs.client }}
       app: ${{ steps.latest.outputs.app }}
     steps:
+      - { uses: actions/checkout@v7, with: { persist-credentials: false } }
       - id: latest
-        run: |
-          for name in client app; do
-            version=$(curl -fsSL -A "Geph5 autobuild ($GITHUB_REPOSITORY)" "https://crates.io/api/v1/crates/geph5-$name" | jq -er '.crate.max_stable_version')
-            echo "$name=$version" >> "$GITHUB_OUTPUT"
-          done
+        run: bash scripts/versions.sh
   build:
     needs: versions
     env:
@@ -36,21 +33,7 @@ jobs:
       - { uses: actions/checkout@v7, with: { persist-credentials: false } }
       - shell: bash
         env: { TARGET: '${{ matrix.target }}', CPU: '${{ matrix.cpu }}' }
-        run: |
-          if [[ $RUNNER_OS == Linux ]]; then cargo install cross --locked; fi
-          for spec in "geph5-client:$CLIENT" "geph5-app:$APP"; do
-            crate=${spec%:*} version=${spec#*:}
-            binary=${crate/geph5-app/geph5}
-            if [[ $RUNNER_OS == Linux ]]; then
-              curl -fsSL "https://static.crates.io/crates/$crate/$crate-$version.crate" | tar -xz
-              flags=()
-              if [[ -n $CPU ]]; then flags+=(--config "target.$TARGET.rustflags=['-C','target-cpu=$CPU']"); fi
-              (cd "$crate-$version" && cross build "${flags[@]}" --release --target "$TARGET" --target-dir target --bin "$binary")
-              install -D "$crate-$version/target/$TARGET/release/$binary" "out/bin/$binary"
-            else
-              RUSTFLAGS="-C target-feature=+crt-static${CPU:+ -C target-cpu=$CPU}" cargo install --no-track --target "$TARGET" --version "=$version" --bin "$binary" --root . "$crate"
-            fi
-          done
+        run: bash scripts/build.sh
       - if: runner.os == 'Linux'
         env: { ARCH: '${{ matrix.apk }}' }
         run: docker run --rm -v "$PWD:/work" -w /work -e ARCH -e CLIENT -e APP alpine:3.25 sh scripts/package-apk.sh
@@ -79,17 +62,13 @@ jobs:
       - env:
           CLIENT: ${{ needs.versions.outputs.client }}
           APP: ${{ needs.versions.outputs.app }}
-        run: |
-          for spec in "geph5-client:$CLIENT" "geph5-app:$APP"; do
-            crate=${spec%:*} version=${spec#*:}
-            image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$crate
-            docker buildx build --platform linux/amd64,linux/arm64 --target "$crate" -f Containerfile --push -t "$image:${version/+/_}" -t "$image:latest" ctx
-          done
+        run: bash scripts/publish.sh
   release:
     needs: [versions, build]
     runs-on: ubuntu-24.04
     permissions: { contents: write }
     steps:
+      - { uses: actions/checkout@v7, with: { persist-credentials: false } }
       - uses: actions/download-artifact@v8
         with: { path: artifacts }
       - env:
@@ -97,25 +76,4 @@ jobs:
           GH_REPO: ${{ github.repository }}
           CLIENT: ${{ needs.versions.outputs.client }}
           APP: ${{ needs.versions.outputs.app }}
-        run: |
-          for spec in "geph5-client:$CLIENT" "geph5-app:$APP"; do
-            crate=${spec%:*} version=${spec#*:}
-            binary=${crate/geph5-app/geph5}
-            tag=$crate-v$version
-            mkdir "$tag"
-            for dir in artifacts/linux-*; do
-              chmod +x "$dir/$binary"
-              tar -czf "$tag/$tag-${dir##*/}.tar.gz" -C "$dir" "$binary"
-            done
-            for dir in artifacts/windows-*; do
-              python3 -m zipfile -c "$tag/$tag-${dir##*/}.zip" "$dir/$binary.exe"
-            done
-            for dir in artifacts/openwrt-*; do
-              cp "$dir/$crate-${version%%+*}-r1.apk" "$tag/$crate-${version%%+*}-r1-${dir##*/}.apk"
-            done
-            if gh release view "$tag" >/dev/null; then
-              gh release upload "$tag" "$tag"/* --clobber
-            else
-              gh release create "$tag" "$tag"/* --target "$GITHUB_SHA" --notes "https://crates.io/crates/$crate/$version"
-            fi
-          done
+        run: bash scripts/release.sh
