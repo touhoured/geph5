@@ -1,5 +1,17 @@
 #!/usr/bin/env bash
-set -e
+set -eo pipefail
+
+upstream_diff() {
+    local crate=$1 tag=$2 upstream=https://github.com/geph-official/geph5
+    git ls-remote --refs --sort=version:refname "$upstream" "refs/tags/$crate-v*" |
+        awk -F/ -v tag="$tag" -v upstream="$upstream" '
+            /-v[0-9]+\.[0-9]+\.[0-9]+(\+.*)?$/ {
+                if (++count > 1 && $NF == tag)
+                    printf "\n\n[Upstream changes](%s/compare/%s...%s)", upstream, previous, tag
+                previous = $NF
+            }
+        '
+}
 
 release() {
     local crate=$1 version=$2 binary=$3
@@ -19,11 +31,15 @@ release() {
         cp "$dir/$apk_base.apk" "$tag/$apk_base-${dir##*/}.apk"
     done
 
-    if gh release view "$tag" >/dev/null; then
+    local url=https://crates.io/crates/$crate/$version notes body
+    notes="$url$(upstream_diff "$crate" "$tag")"
+    if body=$(gh release view "$tag" --json body --jq .body); then
         gh release upload "$tag" "$tag"/* --clobber
+        if [[ $body == "$url" && $body != "$notes" ]]; then
+            gh release edit "$tag" --notes "$notes"
+        fi
     else
-        gh release create "$tag" "$tag"/* --target "$GITHUB_SHA" \
-            --notes "https://crates.io/crates/$crate/$version"
+        gh release create "$tag" "$tag"/* --target "$GITHUB_SHA" --notes "$notes"
     fi
 }
 
